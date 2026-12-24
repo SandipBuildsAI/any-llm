@@ -192,13 +192,67 @@ def test_convert_completion_params_stop_list_and_extra_kwargs() -> None:
     assert config["topKSampling"] == 40
 
 
-def test_resolve_response_format_dict_passthrough() -> None:
+_CITY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+}
+# The SDK rejects a bare schema without a top-level `type`, which recursive models produce.
+_REF_SCHEMA: dict[str, Any] = {"$ref": "#/$defs/Node", "$defs": {"Node": {"type": "object"}}}
+
+
+@pytest.mark.parametrize(
+    ("response_format", "expected"),
+    [
+        (
+            {"type": "json_schema", "json_schema": {"name": "City", "schema": _CITY_SCHEMA}},
+            {"type": "json", "jsonSchema": _CITY_SCHEMA},
+        ),
+        (
+            {"type": "json_schema", "json_schema": {"name": "Node", "schema": _REF_SCHEMA}},
+            {"type": "json", "jsonSchema": _REF_SCHEMA},
+        ),
+        ({"type": "json_object"}, {"type": "object"}),
+        ({"type": "text"}, None),
+    ],
+)
+def test_resolve_response_format_translates_openai_dicts(
+    response_format: dict[str, Any], expected: dict[str, Any] | None
+) -> None:
     params = CompletionParams(
         model_id="qwen3-0.6b",
         messages=[{"role": "user", "content": "hi"}],
-        response_format={"type": "json_object"},
+        response_format=response_format,
     )
-    assert LmstudioProvider._resolve_response_format(params) == {"type": "json_object"}
+    assert LmstudioProvider._resolve_response_format(params) == expected
+
+
+@pytest.mark.parametrize(
+    "response_format",
+    [_CITY_SCHEMA, {"type": "json", "jsonSchema": _CITY_SCHEMA}],
+    ids=["raw_schema", "sdk_setting"],
+)
+def test_resolve_response_format_dict_passthrough(response_format: dict[str, Any]) -> None:
+    params = CompletionParams(
+        model_id="qwen3-0.6b",
+        messages=[{"role": "user", "content": "hi"}],
+        response_format=response_format,
+    )
+    assert LmstudioProvider._resolve_response_format(params) == response_format
+
+
+@pytest.mark.parametrize(
+    "response_format",
+    [{"type": "json_schema"}, {"type": "json_schema", "json_schema": {"name": "City"}}],
+)
+def test_resolve_response_format_without_schema_raises(response_format: dict[str, Any]) -> None:
+    params = CompletionParams(
+        model_id="qwen3-0.6b",
+        messages=[{"role": "user", "content": "hi"}],
+        response_format=response_format,
+    )
+    with pytest.raises(ValueError, match=r"json_schema\.schema"):
+        LmstudioProvider._resolve_response_format(params)
 
 
 def test_resolve_response_format_pydantic() -> None:
@@ -297,6 +351,33 @@ async def test_acompletion_streaming() -> None:
     assert chunks[0].choices[0].delta.reasoning is not None
     assert chunks[1].choices[0].delta.content == "hello"
     assert chunks[2].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_acompletion_sends_inner_schema_of_openai_response_format(stream: bool) -> None:
+    provider = LmstudioProvider()
+
+    model_handle = Mock()
+    model_handle.respond = AsyncMock(return_value=_make_prediction_result())
+    model_handle.respond_stream = AsyncMock(return_value=_FakeStream([], _make_prediction_result()))
+    inner_client = Mock()
+    inner_client.llm.model = AsyncMock(return_value=model_handle)
+
+    with _patch_async_client(inner_client):
+        result = await provider._acompletion(
+            CompletionParams(
+                model_id="m",
+                messages=[{"role": "user", "content": "Hello"}],
+                response_format={"type": "json_schema", "json_schema": {"name": "City", "schema": _CITY_SCHEMA}},
+                stream=stream,
+            )
+        )
+        if stream:
+            _ = [chunk async for chunk in result]  # type: ignore[union-attr]
+
+    sdk_call = model_handle.respond_stream if stream else model_handle.respond
+    assert sdk_call.call_args.kwargs["response_format"] == {"type": "json", "jsonSchema": _CITY_SCHEMA}
 
 
 @pytest.mark.asyncio

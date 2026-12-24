@@ -149,13 +149,30 @@ class LmstudioProvider(AnyLLM):
 
     @staticmethod
     def _resolve_response_format(params: CompletionParams) -> dict[str, Any] | None:
-        """Translate response_format into a JSON schema the SDK can enforce."""
-        if params.response_format is None:
+        """Translate response_format into a JSON schema the SDK can enforce.
+
+        The SDK reads any other dict with a `type` key as the JSON schema itself, so the OpenAI-style
+        dicts (`json_schema`, `json_object`, `text`) are translated here. Any other dict, such as
+        a raw schema, is passed through unchanged.
+        """
+        response_format = params.response_format
+        if response_format is None:
             return None
-        if is_structured_output_type(params.response_format):
-            return get_json_schema(params.response_format)
-        if isinstance(params.response_format, dict):
-            return params.response_format
+        if is_structured_output_type(response_format):
+            return get_json_schema(response_format)
+        if isinstance(response_format, dict):
+            response_type = response_format.get("type")
+            if response_type == "json_schema":
+                json_schema = response_format.get("json_schema")
+                if json_schema is None or "schema" not in json_schema:
+                    msg = "json_schema response_format must include 'json_schema.schema'"
+                    raise ValueError(msg)
+                return {"type": "json", "jsonSchema": json_schema["schema"]}
+            if response_type == "json_object":
+                return {"type": "object"}
+            if response_type == "text":
+                return None
+            return response_format
         return None
 
     @staticmethod
